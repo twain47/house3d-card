@@ -38,6 +38,7 @@ rooms:
     floor: loft
     rects: [[0, 0, 8, 6]]
     ceiling: {type: attic, axis: y, from: 0, to: 6, knee: 0.0, pitch: 45}
+    heated: false             # no radiator (matters for the temperature estimate)
 
 stairs:                     # a flight rises from y0 to y1 between x0 and x1
   - {key: main, floor: ground, x0: 3.55, x1: 4.45, y0: 1.55, y1: 4.8, steps: 13}
@@ -97,3 +98,18 @@ lights:
   - {entity: light.bedroom_1, floor: first, x: 1.75, y: 3.0, fitting: globe}
   - {entity: light.bedroom_2, floor: first, x: 6.25, y: 3.0, fitting: globe, watts: 9.5, note: 9.5 W LED}
   - {entity: local.loft_bulb, name: Loft bulb, floor: loft, x: 4.0, y: 3.0, fitting: pendant, lumens: 400}
+
+# Temperature mode: where the temperature sensors are, and what gives the
+# outside temperature (a weather.* entity's temperature, or a sensor).  Rooms
+# without a sensor are estimated from their neighbours, the outside and a
+# heating rate fitted to the sensed rooms (see the README).
+outside: weather.home
+sensors:
+  - {entity: sensor.living_room_temperature, floor: ground, x: 0.4, y: 3.0}
+  - {entity: sensor.hall_temperature, floor: ground, x: 4.0, y: 5.5}
+  - {entity: sensor.bedroom_1_temperature, floor: first, x: 3.1, y: 0.5}
+
+# Optional: override the heat-loss figures (W/m2K) the estimate uses.
+thermal:
+  wall_external: 1.5          # this house: solid brick
+  window: 2.8

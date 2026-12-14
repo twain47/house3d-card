@@ -11,7 +11,8 @@
  *   title: House                 # optional
  *   model: /local/house3d/house.json   # optional (this is the default: /config/www/house3d/house.json)
  *   height: 85vh                 # optional
- *   mode: illumination           # optional initial mode (illumination | none)
+ *   mode: illumination           # optional initial mode (illumination | temperature | none)
+ *   outside: weather.home        # optional: outside temperature entity (default: house.json)
  *   lumens: 800                  # optional: override every fitting's output (default: house.json)
  *   lights:                      # optional per-light overrides (light.* or switch.*)
  *     light.kitchen: { lumens: 1600 }
@@ -19,7 +20,7 @@
 import * as THREE from './three.module.min.js';
 import { OrbitControls } from './OrbitControls.js';
 
-const VERSION = '0.8.0';
+const VERSION = '0.9.0';
 const DEFAULT_MODEL = '/local/house3d/house.json';
 const PPM = 20;             // heatmap pixels per metre
 const PIN_H = 1.2;          // pin head height above the floor (m)
@@ -46,6 +47,84 @@ function luxColour(e) {
   }
   return LUX_RGB[LUX_RGB.length - 1][1];
 }
+
+// Temperature (deg C) -> colour: blue when cold, red when warm.
+const TEMP_STOPS = [
+  [10, '#3b4cc0'], [14, '#7b9ff9'], [17, '#c0d4f5'], [19, '#f2cbb7'], [21, '#ee8468'], [24, '#b40426'],
+];
+const TEMP_RGB = TEMP_STOPS.map(([v, c]) => [v, hexRgb(c)]);
+const NO_DATA = [190, 190, 190];
+
+function tempColour(t) {
+  if (!Number.isFinite(t)) return NO_DATA;
+  if (t <= TEMP_RGB[0][0]) return TEMP_RGB[0][1];
+  for (let i = 1; i < TEMP_RGB.length; i++) {
+    const [v1, c1] = TEMP_RGB[i];
+    if (t < v1) {
+      const [v0, c0] = TEMP_RGB[i - 1];
+      const k = (t - v0) / (v1 - v0);
+      return [0, 1, 2].map((n) => c0[n] + (c1[n] - c0[n]) * k);
+    }
+  }
+  return TEMP_RGB[TEMP_RGB.length - 1][1];
+}
+
+// Steady-state heat network (house.json "thermal": nodes, links [a, b, W/K]).
+// Rooms with a sensor are held at their reading, the outside at the outside
+// temperature and the ground at a fixed temperature; every other room settles
+// where the heat flowing in balances the heat flowing out.  Heating is one
+// rate per square metre of heated floor, fitted so the sensed rooms balance
+// too (least squares).  Returns { temps: {key: degC}, q: W/m2 }.
+function solveThermal(thermal, fixed, outside) {
+  const nodes = thermal.nodes;
+  const nb = new Map(nodes.map((n) => [n.key, []]));
+  for (const [a, b, g] of thermal.links) {
+    if (b === 'outside' && !Number.isFinite(outside)) continue;
+    if (!nb.has(a)) continue;
+    nb.get(a).push([b, g]);
+    if (nb.has(b)) nb.get(b).push([a, g]);
+  }
+  const free = nodes.filter((n) => !(n.key in fixed));
+  const known = Object.values(fixed);
+  const start = known.length ? known.reduce((s, v) => s + v, 0) / known.length : 18;
+  const run = (src, held, ext) => {
+    const T = { ...held };
+    for (const n of free) T[n.key] = start;
+    for (let it = 0; it < 20000; it++) {
+      let delta = 0;
+      for (const n of free) {
+        let num = src(n), den = 0;
+        for (const [j, g] of nb.get(n.key)) { num += g * (j in ext ? ext[j] : T[j]); den += g; }
+        if (!den) continue;
+        const v = num / den;
+        delta = Math.max(delta, Math.abs(v - T[n.key]));
+        T[n.key] = v;
+      }
+      if (delta < 1e-6) break;
+    }
+    return T;
+  };
+  const ext = { outside, ground: thermal.ground };
+  const zero = Object.fromEntries(Object.keys(fixed).map((k) => [k, 0]));
+  const T0 = run(() => 0, fixed, ext);                                     // no heating
+  const T1 = run((n) => (n.heated ? n.area : 0), zero, { outside: 0, ground: 0 });   // 1 W/m2, all else 0
+  let ab = 0, bb = 0;
+  for (const n of nodes) {
+    if (!(n.key in fixed) || !n.heated) continue;
+    let a = 0, b = n.area;
+    for (const [j, g] of nb.get(n.key)) {
+      a += g * (fixed[n.key] - (j in ext ? ext[j] : T0[j]));
+      b += g * (j in ext ? 0 : T1[j]);
+    }
+    ab += a * b; bb += b * b;
+  }
+  const q = bb > 0 ? Math.max(0, ab / bb) : 0;
+  const temps = {};
+  for (const n of nodes) temps[n.key] = n.key in fixed ? fixed[n.key] : T0[n.key] + q * T1[n.key];
+  return { temps, q };
+}
+
+const toC = (v, unit) => (/F/.test(unit || '') ? ((v - 32) * 5) / 9 : v);
 
 const ETA = 0.85;           // fixture efficiency (shade losses)
 const RHO = 0.6;            // average surface reflectance
@@ -93,6 +172,33 @@ const MODES = {
         colour: luxColour,
         format: (v) => `${Math.round(v)} lx`,
       };
+    },
+  },
+  temperature: {
+    label: 'Temperature',
+    note: '',
+    legend: (card) => TEMP_STOPS.slice().reverse().map(([v, c]) => [c, card.fmtTemp(v)]).concat([[`rgb(${NO_DATA})`, 'no data']]),
+    begin(card) { card._thermal = card.solveTemperature(); },
+    prepare(room, card) {
+      const v = card._thermal?.temps[room.key];
+      const t = Number.isFinite(v) ? v : NaN;
+      return { value: () => t, colour: tempColour, format: (x) => card.fmtTemp(x) };
+    },
+    describe(room, card) {
+      const th = card._thermal;
+      if (!th) return '';
+      const v = th.temps[room.key];
+      const sensed = th.sensed[room.key];
+      return sensed
+        ? `<div>Measured ${card.fmtTemp(v)}</div><div class="note">${sensed.map((e) => card._name(e)).join(', ')}</div>`
+        : `<div>Estimated ${card.fmtTemp(v)}</div><div class="note">No sensor: from the rooms around it, the outside and the fitted heating.</div>`;
+    },
+    summary(card) {
+      const th = card._thermal;
+      if (!th) return '';
+      if (th.error) return th.error;
+      return `House average ${card.fmtTemp(th.average)} (by volume). Outside ${card.fmtTemp(th.outside)}. `
+        + `Fitted heating ${Math.round(th.q)} W/m². Rooms without a sensor are an estimate.`;
     },
   },
   none: {
@@ -293,6 +399,7 @@ details > summary { cursor: pointer; font-weight: 600; margin-bottom: 6px; }
 class House3dCard extends HTMLElement {
   setConfig(config) {
     this._config = { title: 'House', height: '85vh', lights: {}, ...config };
+    this._thermal = null;
     this._prefsKey = `house3d-card:${this._config.title}`;
     this._sim = this._sim || {};      // preview on/off for fittings not in HA
     const p = load(this._prefsKey);
@@ -309,7 +416,7 @@ class House3dCard extends HTMLElement {
     const prev = this._hass;
     this._hass = hass;
     if (!this._model) return;
-    const changed = this._model.lights.some((l) => !prev || prev.states[l.entity] !== hass.states[l.entity]);
+    const changed = this._watch.some((e) => !prev || prev.states[e] !== hass.states[e]);
     if (changed) { this._refreshStates(); }
   }
 
@@ -334,6 +441,51 @@ class House3dCard extends HTMLElement {
     const lm = this.lumensMax(light);
     const b = st.attributes.brightness;
     return lm * (b == null ? 1 : b / 255);
+  }
+
+  // -- temperature
+  _outsideEntity() { return this._config.outside || this._model.outside || null; }
+
+  _readTemp(entity) {
+    const st = this._hass?.states[entity];
+    if (!st) return NaN;
+    if (entity.startsWith('weather.')) {
+      return toC(Number(st.attributes.temperature), st.attributes.temperature_unit);
+    }
+    const v = parseFloat(st.state);
+    return Number.isFinite(v) ? toC(v, st.attributes.unit_of_measurement) : NaN;
+  }
+
+  solveTemperature() {
+    const m = this._model;
+    if (!m.thermal || !(m.sensors || []).length) {
+      return { temps: {}, sensed: {}, error: 'No temperature sensors in house.json (add sensors: and rebuild).' };
+    }
+    const byRoom = {};
+    for (const s of m.sensors) {
+      const v = this._readTemp(s.entity);
+      if (Number.isFinite(v)) (byRoom[s.room] = byRoom[s.room] || []).push([s.entity, v]);
+    }
+    const fixed = {}, sensed = {};
+    for (const [room, list] of Object.entries(byRoom)) {
+      fixed[room] = list.reduce((a, [, v]) => a + v, 0) / list.length;
+      sensed[room] = list.map(([e]) => e);
+    }
+    if (!Object.keys(fixed).length) return { temps: {}, sensed, error: 'No temperature sensor is reporting.' };
+    const oe = this._outsideEntity();
+    const outside = oe ? this._readTemp(oe) : NaN;
+    const { temps, q } = solveThermal(m.thermal, fixed, outside);
+    let tv = 0, vol = 0;
+    for (const n of m.thermal.nodes) {
+      if (m.rooms.some((r) => r.key === n.key) && Number.isFinite(temps[n.key])) { tv += temps[n.key] * n.volume; vol += n.volume; }
+    }
+    return { temps, sensed, q, outside, average: vol ? tv / vol : NaN };
+  }
+
+  fmtTemp(c) {
+    if (!Number.isFinite(c)) return '–';
+    const f = this._hass?.config?.unit_system?.temperature === '°F';
+    return f ? `${Math.round(c * 9 / 5 + 32)} °F` : `${c.toFixed(1)} °C`;
   }
 
   // -- setup
@@ -366,6 +518,8 @@ class House3dCard extends HTMLElement {
 
   _init(model) {
     this._model = model;
+    const oe = this._outsideEntity();
+    this._watch = [...model.lights.map((l) => l.entity), ...(model.sensors || []).map((s) => s.entity), ...(oe ? [oe] : [])];
     for (const room of model.rooms) {
       room.polys = room.polys || [];
       const area = room.rects.reduce((s, [x0, y0, x1, y1]) => s + (x1 - x0) * (y1 - y0), 0)
@@ -531,6 +685,7 @@ class House3dCard extends HTMLElement {
   _refreshStates() {
     if (!this._floors) return;
     const mode = MODES[this._ui.mode];
+    mode.begin?.(this);
     for (const f of this._floors) {
       const ctx = f.canvas.getContext('2d');
       const img = ctx.createImageData(f.canvas.width, f.canvas.height);
@@ -572,8 +727,23 @@ class House3dCard extends HTMLElement {
           }
         }
       }
+      // mark the temperature sensors
+      if (this._ui.mode === 'temperature') {
+        for (const s of (this._model.sensors || []).filter((q) => q.floor === f.floor.key)) {
+          const px = (s.x - f.bb.x0) * PPM, py = (f.bb.y1 - s.y) * PPM;
+          ctx.fillStyle = Number.isFinite(this._readTemp(s.entity)) ? '#ffffff' : '#9a9a9a';
+          ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.rect(px - 4, py - 4, 8, 8);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
       f.tex.needsUpdate = true;
     }
+    const note = this._panel?.querySelector('.mode-note');
+    if (note) note.textContent = mode.summary ? mode.summary(this) : mode.note;
     for (const l of this._model.lights) {
       const lm = this.lumensOn(l);
       const st = this._st(l.entity);
@@ -637,8 +807,9 @@ class House3dCard extends HTMLElement {
       q('.v-wallH').textContent = `${u.wallH}%`;
       q('.v-wallO').textContent = `${u.wallO}%`;
       const m = MODES[u.mode];
-      q('.legend').innerHTML = m.legend.map(([c, t]) => `<div><i style="background:${c}"></i>${t}</div>`).join('');
-      q('.mode-note').textContent = m.note;
+      const legend = typeof m.legend === 'function' ? m.legend(this) : m.legend;
+      q('.legend').innerHTML = legend.map(([c, t]) => `<div><i style="background:${c}"></i>${t}</div>`).join('');
+      q('.mode-note').textContent = m.summary ? m.summary(this) : m.note;
     };
     this._panel.addEventListener('input', (ev) => {
       const el = ev.target;
@@ -718,7 +889,8 @@ class House3dCard extends HTMLElement {
       const r = s.room, st = r.stats;
       const floor = this._model.floors.find((f) => f.key === r.floor).name;
       el.innerHTML = `<b>${r.name}</b><div class="note">${floor} floor · ${r.area.toFixed(1)} m²</div>
-        ${st.format ? `<div>Average ${st.format(st.avg)}, max ${st.format(st.max)}</div>` : ''}
+        ${MODES[this._ui.mode].describe ? MODES[this._ui.mode].describe(r, this)
+          : st.format ? `<div>Average ${st.format(st.avg)}, max ${st.format(st.max)}</div>` : ''}
         ${this.roomLights(r.key).map((l) => this._lightRow(l)).join('') || '<div class="note">No lights</div>'}`;
     } else if (s.light) {
       const l = s.light;

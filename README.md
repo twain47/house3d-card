@@ -1,6 +1,9 @@
 # House 3D Card
 
-A Home Assistant dashboard card that shows your house as an exploded 3D model, floor by floor, with live lights. Rooms are coloured by a predicted light level worked out from where each light is and how bright it is set, and clicking a room or a light pin lets you switch and dim it.
+A Home Assistant dashboard card that shows your house as an exploded 3D model, floor by floor, with live lights and temperatures. Rooms are coloured by a mode:
+
+- **Illumination**: a predicted light level, from where each light is and how bright it is set. Clicking a room or a light pin lets you switch and dim it.
+- **Temperature**: every room's temperature, measured where there is a sensor and estimated for the rest from a simple heat model of the house, with a whole-house average.
 
 ![Example house](docs/screenshot.png)
 
@@ -34,7 +37,8 @@ type: custom:house3d-card
 title: House                          # optional
 model: /local/house3d/house.json      # optional, this is the default
 height: 85vh                          # optional
-mode: illumination                    # optional initial mode: illumination | none
+mode: illumination                    # optional initial mode: illumination | temperature | none
+outside: weather.home                 # optional: outside temperature entity (default: from house.json)
 lumens: 800                           # optional: override every fitting's output
 lights:                               # optional per-light overrides
   light.kitchen: { lumens: 1600 }
@@ -90,6 +94,30 @@ A **void** room (`void: true`) is a hole in the floor, such as a stairwell.
 - `name` gives a `local.*` fitting a display name.
 
 The room a light belongs to is the one its x, y falls in. Set `room:` to override that.
+
+### Temperature sensors
+
+```yaml
+outside: weather.home          # a weather.* entity (its temperature attribute) or a temperature sensor
+sensors:
+  - {entity: sensor.hall_temperature, floor: ground, x: 4.0, y: 5.5}   # the room is the one x, y falls in
+thermal:                       # optional: override any heat-loss figure (W/m2K)
+  wall_external: 1.5
+```
+
+Mark rooms with no heating (a loft, a cellar, a garage) with `heated: false` on the room. Stairwell voids are unheated already.
+
+The `thermal` defaults are rough figures for a UK house: `wall_external` 1.5 (solid brick is nearer 2, a filled cavity 0.5), `wall_earth` 0.5 (walls of a floor below ground), `window` 2.8 (single glazing about 5), `door_external` 3, `roof` 0.3 (an insulated loft), `floor_ground` 0.7, `floor_exposed` 0.5, `wall_internal` 2, `floor_internal` 1.5, `door` 10 (an internal door that is open some of the time), `open` 30 (archways, banisters and stairwells, where air moves freely), `air_changes` 0.5 per hour, and `ground_temperature` 10 °C.
+
+![Temperature mode](docs/temperature.png)
+
+## The temperature model
+
+The builder turns the house into a heat network. Each room (and stairwell void) is a node, linked to its neighbours, the outside and the ground by a conductance in W/K. That conductance comes from shared wall, floor and ceiling areas, doors and openings, windows, the roof and draughts, using the U-values above.
+
+The card holds each room with a sensor at its reading (the mean, if it has several), the outside at the outside temperature and the ground at `ground_temperature`. It then solves for the steady state. Heating is modelled as one rate per square metre of heated floor, fitted so that the sensed rooms balance as well; the card shows the fitted figure. Rooms without a sensor settle where the heat coming in from heating and warmer neighbours matches what they lose. The house average is weighted by room volume.
+
+It is an estimate, not a measurement. It assumes every heated room gets the same heat per square metre, and it ignores sun, people, cooking, thermostats and how fast rooms warm up and cool down, so a room with its radiator off or a sunny window will be off. More sensors, spread across floors and sides of the house, make it better. If the outside temperature is unavailable the card leaves the outside out of the model rather than guessing.
 
 ## The illumination model
 

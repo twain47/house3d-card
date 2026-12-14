@@ -17,7 +17,8 @@
 <main>
   <p>house3d card with the example house and stand-in Home Assistant states. Serve the repository root
   (<code>python3 -m http.server</code>) and open <code>/demo/</code>.
-  Click a room or a light pin; the buttons toggle the stand-in lights.</p>
+  Click a room or a light pin; the buttons toggle the stand-in lights. Switch the mode to Temperature
+  (or open <code>?mode=temperature</code>) for the temperature estimate.</p>
   <div id="slot"></div>
 </main>
 <script type="module">
@@ -35,10 +36,18 @@
   set('light.landing', true, 30, 'Landing');
   set('light.bedroom_1', false, 0, 'Bedroom 1');
   set('light.bedroom_2', true, 50, 'Bedroom 2');
+  const temp = (id, v, name) => { states[id] = { entity_id: id, state: String(v),
+    attributes: { friendly_name: name, unit_of_measurement: '°C', device_class: 'temperature' } }; };
+  temp('sensor.living_room_temperature', 20.6, 'Living Room Temperature');
+  temp('sensor.hall_temperature', 17.9, 'Hall Temperature');
+  temp('sensor.bedroom_1_temperature', 18.4, 'Bedroom 1 Temperature');
+  states['weather.home'] = { entity_id: 'weather.home', state: 'cloudy',
+    attributes: { friendly_name: 'Home', temperature: 6.5, temperature_unit: '°C' } };
 
   const card = document.createElement('house3d-card');
-  card.setConfig({ title: 'Example house', model: '../example/house.json', height: '80vh' });
-  const push = () => { card.hass = { states: { ...states }, callService } ; };
+  const mode = new URLSearchParams(location.search).get('mode') || 'illumination';
+  card.setConfig({ title: 'Example house', model: '../example/house.json', height: '80vh', mode });
+  const push = () => { card.hass = { states: { ...states }, callService, config: { unit_system: { temperature: '°C' } } }; };
   function callService(domain, service, data) {
     const id = data.entity_id, st = states[id];
     if (service === 'toggle') set(id, st.state !== 'on', 100, st.attributes.friendly_name);

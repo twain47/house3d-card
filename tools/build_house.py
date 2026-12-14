@@ -30,6 +30,26 @@ FITTING_TYPES = {
     "none":      (1, 0.0, 0, 1.0),
 }
 PIN_DROP = 0.5      # light pin position: this far below the ceiling
+
+# Heat-loss figures for the temperature mode.  U-values in W/m2K (rough,
+# typical of a UK house; override any of them under `thermal:`), air changes
+# per hour for draughts, and the ground temperature under the house in C.
+THERMAL_DEFAULTS = {
+    "wall_external": 1.5,       # solid brick ~2, filled cavity ~0.5
+    "wall_earth": 0.5,          # walls of a floor below ground level
+    "window": 2.8,              # double glazing; single ~5
+    "door_external": 3.0,
+    "roof": 0.3,                # insulated loft
+    "floor_ground": 0.7,        # floor on the ground (or over it)
+    "floor_exposed": 0.5,       # floor over the open air
+    "wall_internal": 2.0,
+    "floor_internal": 1.5,      # floor/ceiling between storeys
+    "door": 10.0,               # an internal door, open some of the time
+    "open": 30.0,               # archways, banisters, stairwells: air moves freely
+    "air_changes": 0.5,
+    "ground_temperature": 10.0,
+}
+SPECIAL = ("outside", "ground")
 EPS = 1e-3
 
 
@@ -111,6 +131,7 @@ class House:
             polys = [[(_num(p[0], what), _num(p[1], what)) for p in poly] for poly in r.get("polys") or []]
             self.rooms.append({"key": key, "name": r.get("name", key), "floor": fl, "rects": rects,
                                "polys": polys, "void": bool(r.get("void", False)),
+                               "heated": bool(r.get("heated", not r.get("void", False))),
                                "h": self._ceiling_checked(r.get("ceiling"), fl, what)})
         keys = [r["key"] for r in self.rooms]
         dup = {k for k in keys if keys.count(k) > 1}
@@ -128,7 +149,7 @@ class House:
             if top is None:
                 raise HouseError(f"{what}: kind must be door, opening or open, got {kind!r}")
             fl, axis, at, a0, a1 = self._opening(o, what)
-            self.doors.append((fl, axis, at, a0, a1, o.get("height", top)))
+            self.doors.append((fl, axis, at, a0, a1, o.get("height", top), kind))
 
         self.windows = []
         for i, o in enumerate(d.get("windows") or []):
@@ -160,6 +181,25 @@ class House:
             self.stair_tops.add((self._floor(t.get("floor"), "stair_tops"), t.get("wall", "h"), round(t["at"], 3)))
 
         self.lights = d.get("lights") or []
+
+        self.outside = d.get("outside")
+        self.sensors = []
+        for i, s in enumerate(d.get("sensors") or []):
+            what = f"sensors[{i}]"
+            eid = s.get("entity")
+            if not isinstance(eid, str) or "." not in eid:
+                raise HouseError(f"{what}: entity must be an entity id, e.g. sensor.hall_temperature")
+            fl = self._floor(s.get("floor"), f"{what} ({eid})")
+            x, y = _num(s.get("x"), f"{eid} x"), _num(s.get("y"), f"{eid} y")
+            room = s.get("room") or self.room_of(fl, x, y)
+            if room is None:
+                raise HouseError(f"{eid}: ({x}, {y}) is not inside a room on floor {fl!r}")
+            self.sensors.append({"entity": eid, "floor": fl, "room": room, "x": x, "y": y})
+        t = d.get("thermal") or {}
+        unknown = set(t) - set(THERMAL_DEFAULTS)
+        if unknown:
+            raise HouseError(f"thermal: unknown keys {sorted(unknown)} (known: {', '.join(THERMAL_DEFAULTS)})")
+        self.thermal = {**THERMAL_DEFAULTS, **t}
 
     # -- validation helpers
     def _floor(self, key, what):
@@ -256,7 +296,7 @@ def _split_openings(h, floor, axis, c, a0, a1):
     the wall spans base..min(height, cap), and glass is (sill, head) or None."""
     on = lambda ax, cc, d0, d1: ax == axis and abs(cc - c) < EPS and d0 < a1 and d1 > a0
     cuts = [(max(d0, a0), min(d1, a1), "door", top, None)
-            for fl, ax, cc, d0, d1, top in h.doors if fl == floor and on(ax, cc, d0, d1)]
+            for fl, ax, cc, d0, d1, top, _ in h.doors if fl == floor and on(ax, cc, d0, d1)]
     cuts += [(max(d0, a0), min(d1, a1), "window", head, sill)
              for fl, ax, cc, d0, d1, sill, head in h.windows if fl == floor and on(ax, cc, d0, d1)]
     out, pos = [], a0
@@ -422,7 +462,147 @@ def house_json(h):
         "glass": glass,
         "skylights": {f: [skylight(fl, r) for fl, r in h.skylights if fl == f] for f in h.floors},
         "lights": [light_json(h, i, l) for i, l in enumerate(h.lights)],
+        "sensors": h.sensors,
+        "outside": h.outside,
+        "thermal": thermal_json(h),
     }
+
+
+# ---- thermal network ---------------------------------------------------------
+def _area(r):
+    a = sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in r["rects"])
+    for poly in r["polys"]:
+        a += abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]))) / 2
+    return a
+
+
+def _mean_ceiling(r, step=0.25):
+    hs = []
+    for x0, y0, x1, y1 in r["rects"]:
+        nx, ny = max(1, round((x1 - x0) / step)), max(1, round((y1 - y0) / step))
+        hs += [r["h"](x0 + (x1 - x0) * (i + 0.5) / nx, y0 + (y1 - y0) * (j + 0.5) / ny)
+               for i in range(nx) for j in range(ny)]
+    return sum(hs) / len(hs)
+
+
+def _overlap(ra, rb):
+    tot = 0.0
+    for ax0, ay0, ax1, ay1 in ra:
+        for bx0, by0, bx1, by1 in rb:
+            w, d = min(ax1, bx1) - max(ax0, bx0), min(ay1, by1) - max(ay0, by0)
+            if w > 0 and d > 0:
+                tot += w * d
+    return tot
+
+
+def thermal_json(h):
+    """Rooms (and stairwell voids) as nodes of a heat network, linked to each
+    other, the outside and the ground by conductances G in W/K.  The card
+    holds sensed rooms at their readings and solves for the rest."""
+    U = h.thermal
+    links = {}
+
+    def add(a, b, g):
+        if g <= 0 or a == b:
+            return
+        k = tuple(sorted((a, b), key=lambda n: (n in SPECIAL, n)))
+        links[k] = links.get(k, 0.0) + g
+
+    rooms = {r["key"]: r for r in h.rooms}
+    info = {}
+    for r in h.rooms:
+        area, ceil = _area(r), _mean_ceiling(r)
+        info[r["key"]] = {"key": r["key"], "floor": r["floor"], "area": round(area, 2),
+                          "volume": round(area * ceil, 2), "heated": r["heated"]}
+        add(r["key"], "outside", 0.33 * U["air_changes"] * area * ceil)     # draughts
+
+    # walls: the same boundary walk as wall_segments, keeping which side each room is on
+    for floor, f in h.floors.items():
+        below = f["base"] < -EPS
+        lines = {}
+        for r in h.rooms:
+            if r["floor"] != floor:
+                continue
+            for x0, y0, x1, y1 in r["rects"]:
+                lines.setdefault(("h", round(y0, 3)), []).append((x0, x1, r["key"], +1))
+                lines.setdefault(("h", round(y1, 3)), []).append((x0, x1, r["key"], -1))
+                lines.setdefault(("v", round(x0, 3)), []).append((y0, y1, r["key"], +1))
+                lines.setdefault(("v", round(x1, 3)), []).append((y0, y1, r["key"], -1))
+        for (axis, c), spans in lines.items():
+            pt = (lambda a: (a, c)) if axis == "h" else (lambda a: (c, a))
+            cuts = sorted({round(v, 3) for s in spans for v in s[:2]})
+            for p, q in zip(cuts, cuts[1:]):
+                m = (p + q) / 2
+                cover = [s for s in spans if s[0] < m < s[1]]
+                plus = [s[2] for s in cover if s[3] > 0]
+                minus = [s[2] for s in cover if s[3] < 0]
+                if not cover or (plus and minus and plus[0] == minus[0]):
+                    continue
+                keys = [k for k in (minus[:1] + plus[:1])]
+                hh = sum(min(rooms[k]["h"](*pt(p + (q - p) * (i + 0.5) / 4)) for k in keys) for i in range(4)) / 4
+                doors = [(min(d1, q) - max(d0, p), top, kind) for fl, ax, cc, d0, d1, top, kind in h.doors
+                         if fl == floor and ax == axis and abs(cc - c) < EPS and d0 < q and d1 > p]
+                wins = [(min(d1, q) - max(d0, p)) * max(0.0, min(head, hh) - sill)
+                        for fl, ax, cc, d0, d1, sill, head in h.windows
+                        if fl == floor and ax == axis and abs(cc - c) < EPS and d0 < q and d1 > p]
+                open_a = sum(w * hh for w, _, kind in doors if kind == "open")
+                door_a = sum(w * min(top, hh) for w, top, kind in doors if kind != "open")
+                win_a = sum(wins)
+                wall_a = max(0.0, (q - p) * hh - open_a - door_a - win_a)
+                if len(keys) == 2:
+                    a, b = keys
+                    if frozenset(keys) in h.banisters:
+                        add(a, b, (q - p) * hh * U["open"])
+                    else:
+                        add(a, b, wall_a * U["wall_internal"] + win_a * U["window"] + open_a * U["open"]
+                            + sum(w * min(top, hh) * U["open" if kind == "opening" else "door"]
+                                  for w, top, kind in doors if kind != "open"))
+                elif below:
+                    add(keys[0], "ground", (q - p) * hh * U["wall_earth"])
+                else:   # an "open" gap on an outside wall leads into a bay: no loss there
+                    add(keys[0], "outside", wall_a * U["wall_external"] + win_a * U["window"]
+                        + door_a * U["door_external"])
+
+    # floors and ceilings: rooms that overlap in plan on neighbouring storeys
+    order = sorted(h.floors, key=lambda k: h.floors[k]["base"])
+    for i, floor in enumerate(order):
+        here = [r for r in h.rooms if r["floor"] == floor]
+        above = [r for r in h.rooms if r["floor"] == order[i + 1]] if i + 1 < len(order) else []
+        under = [r for r in h.rooms if r["floor"] == order[i - 1]] if i > 0 else []
+        base = h.floors[floor]["base"]
+        for r in here:
+            top_left, bottom_left = _area(r), _area(r)
+            for s in above:
+                o = _overlap(r["rects"], s["rects"])
+                if o > 0:
+                    void = s["key"] in h.voids      # open upwards into a stairwell; a void's own top is a ceiling
+                    add(r["key"], s["key"], o * U["open" if void else "floor_internal"])
+                    top_left -= o
+            for s in under:
+                bottom_left -= _overlap(r["rects"], s["rects"])
+            add(r["key"], "outside", max(0.0, top_left) * U["roof"])
+            if r["key"] not in h.voids:
+                add(r["key"], "ground" if base < EPS else "outside",
+                    max(0.0, bottom_left) * U["floor_ground" if base < EPS else "floor_exposed"])
+
+    for fl, (x0, y0, x1, y1) in h.skylights:
+        key = h.room_of(fl, (x0 + x1) / 2, (y0 + y1) / 2)
+        if key:
+            add(key, "outside", (x1 - x0) * (y1 - y0) * (U["window"] - U["roof"]))
+
+    for bay in h.bays:
+        key = next((r["key"] for r in h.rooms if r["floor"] == bay["floor"]
+                    and any(tuple(bay["points"][0]) in [tuple(p) for p in poly] for poly in r["polys"])), None)
+        if key is None:
+            continue
+        for (x0, y0), (x1, y1) in zip(bay["points"], bay["points"][1:]):
+            L = math.hypot(x1 - x0, y1 - y0)
+            glass = L * (bay["head"] - bay["sill"])
+            add(key, "outside", glass * U["window"] + (L * bay["height"] - glass) * U["wall_external"])
+
+    return {"nodes": list(info.values()),
+            "links": [[a, b, round(g, 2)] for (a, b), g in sorted(links.items())],
+            "ground": U["ground_temperature"]}
 
 
 def main(argv):
