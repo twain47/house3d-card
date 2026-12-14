@@ -20,7 +20,7 @@
 import * as THREE from './three.module.min.js';
 import { OrbitControls } from './OrbitControls.js';
 
-const VERSION = '0.9.0';
+const VERSION = '0.10.0';
 const DEFAULT_MODEL = '/local/house3d/house.json';
 const PPM = 20;             // heatmap pixels per metre
 const PIN_H = 1.2;          // pin head height above the floor (m)
@@ -72,9 +72,11 @@ function tempColour(t) {
 // Steady-state heat network (house.json "thermal": nodes, links [a, b, W/K]).
 // Rooms with a sensor are held at their reading, the outside at the outside
 // temperature and the ground at a fixed temperature; every other room settles
-// where the heat flowing in balances the heat flowing out.  Heating is one
-// rate per square metre of heated floor, fitted so the sensed rooms balance
-// too (least squares).  Returns { temps: {key: degC}, q: W/m2 }.
+// where the heat flowing in balances the heat flowing out.  Heating is each
+// room's rated emitter output ("heat", W) times one factor, or (with no
+// emitters listed) one rate per square metre of heated floor; either way the
+// factor is fitted so the sensed rooms balance too (least squares).
+// Returns { temps: {key: degC}, q: W/m2, or the share of the time the heating is on }.
 function solveThermal(thermal, fixed, outside) {
   const nodes = thermal.nodes;
   const nb = new Map(nodes.map((n) => [n.key, []]));
@@ -107,11 +109,12 @@ function solveThermal(thermal, fixed, outside) {
   const ext = { outside, ground: thermal.ground };
   const zero = Object.fromEntries(Object.keys(fixed).map((k) => [k, 0]));
   const T0 = run(() => 0, fixed, ext);                                     // no heating
-  const T1 = run((n) => (n.heated ? n.area : 0), zero, { outside: 0, ground: 0 });   // 1 W/m2, all else 0
+  const weight = (n) => (thermal.emitters ? (n.heat || 0) : (n.heated ? n.area : 0));
+  const T1 = run(weight, zero, { outside: 0, ground: 0 });   // unit heating, all else 0
   let ab = 0, bb = 0;
   for (const n of nodes) {
-    if (!(n.key in fixed) || !n.heated) continue;
-    let a = 0, b = n.area;
+    if (!(n.key in fixed)) continue;
+    let a = 0, b = weight(n);
     for (const [j, g] of nb.get(n.key)) {
       a += g * (fixed[n.key] - (j in ext ? ext[j] : T0[j]));
       b += g * (j in ext ? 0 : T1[j]);
@@ -189,16 +192,20 @@ const MODES = {
       if (!th) return '';
       const v = th.temps[room.key];
       const sensed = th.sensed[room.key];
-      return sensed
+      return (sensed
         ? `<div>Measured ${card.fmtTemp(v)}</div><div class="note">${sensed.map((e) => card._name(e)).join(', ')}</div>`
-        : `<div>Estimated ${card.fmtTemp(v)}</div><div class="note">No sensor: from the rooms around it, the outside and the fitted heating.</div>`;
+        : `<div>Estimated ${card.fmtTemp(v)}</div><div class="note">No sensor: from the rooms around it, the outside and the fitted heating.</div>`)
+        + (card._model.thermal.emitters ? `<div class="note">Heating: ${Math.round(card._model.thermal.nodes.find((n) => n.key === room.key)?.heat || 0)} W rated</div>` : '');
     },
     summary(card) {
       const th = card._thermal;
       if (!th) return '';
       if (th.error) return th.error;
+      const heat = card._model.thermal.emitters
+        ? `Heating on about ${Math.round(th.q * 100)}% of the time (fitted)`
+        : `Fitted heating ${Math.round(th.q)} W/m²`;
       return `House average ${card.fmtTemp(th.average)} (by volume). Outside ${card.fmtTemp(th.outside)}. `
-        + `Fitted heating ${Math.round(th.q)} W/m². Rooms without a sensor are an estimate.`;
+        + `${heat}. Rooms without a sensor are an estimate.`;
     },
   },
   none: {
@@ -556,6 +563,9 @@ class House3dCard extends HTMLElement {
       stair: new THREE.MeshLambertMaterial({ color: 0xb59a78 }),
       rail: new THREE.MeshLambertMaterial({ color: 0xb59a78, transparent: true, opacity: 0.55, depthWrite: false }),
       glass: new THREE.MeshLambertMaterial({ color: 0x8fc8ee, transparent: true, opacity: 0.45, depthWrite: false }),
+      radiator: new THREE.MeshLambertMaterial({ color: 0xf6f6f2 }),
+      radiatorOff: new THREE.MeshLambertMaterial({ color: 0xa8a8a8 }),
+      rib: new THREE.LineBasicMaterial({ color: 0xb4b4b0 }),
       sky: new THREE.MeshLambertMaterial({ color: 0x8fc8ee, transparent: true, opacity: 0.6, depthWrite: false,
         side: THREE.DoubleSide }),
     };
@@ -608,6 +618,8 @@ class House3dCard extends HTMLElement {
       }
     }
 
+    group.add(this._radiators(m.radiators?.[floor.key] || []));
+
     const canvas = document.createElement('canvas');
     canvas.width = Math.ceil((bb.x1 - bb.x0) * PPM);
     canvas.height = Math.ceil((bb.y1 - bb.y0) * PPM);
@@ -638,6 +650,35 @@ class House3dCard extends HTMLElement {
     group.add(pins);
 
     return { floor, group, rooms, bb, canvas, tex, picks, pins, walls: null, edges: null };
+  }
+
+  // Panel radiators: a box standing off the wall, with vertical ribs drawn on
+  // both long faces; grey when turned off (level 0).
+  _radiators(list) {
+    const g = new THREE.Group();
+    for (const { rect: [x0, y0, x1, y1], z0, z1, level } of list) {
+      const box = new THREE.BoxGeometry(x1 - x0, z1 - z0, y1 - y0);
+      const mesh = new THREE.Mesh(box, level > 0 ? this._mats.radiator : this._mats.radiatorOff);
+      mesh.position.copy(P((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2));
+      mesh.raycast = () => {};
+      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(box), this._mats.edge);
+      edges.position.copy(mesh.position);
+      edges.raycast = () => {};
+      const pts = [];
+      const alongX = x1 - x0 >= y1 - y0;
+      const len = alongX ? x1 - x0 : y1 - y0, n = Math.max(2, Math.round(len / 0.06));
+      for (let i = 1; i < n; i++) {
+        const a = (alongX ? x0 : y0) + (len * i) / n;
+        for (const face of alongX ? [y0 - 0.002, y1 + 0.002] : [x0 - 0.002, x1 + 0.002]) {
+          const [x, y] = alongX ? [a, face] : [face, a];
+          pts.push(P(x, y, z0 + 0.04), P(x, y, z1 - 0.04));
+        }
+      }
+      const ribs = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), this._mats.rib);
+      ribs.raycast = () => {};
+      g.add(mesh, edges, ribs);
+    }
+    return g;
   }
 
   _rebuildWalls() {

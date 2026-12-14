@@ -48,6 +48,7 @@ THERMAL_DEFAULTS = {
     "open": 30.0,               # archways, banisters, stairwells: air moves freely
     "air_changes": 0.5,
     "ground_temperature": 10.0,
+    "flow_temperature": 75.0,   # boiler flow temperature (C): radiators give their catalogue rating at 75
 }
 SPECIAL = ("outside", "ground")
 EPS = 1e-3
@@ -132,6 +133,7 @@ class House:
             self.rooms.append({"key": key, "name": r.get("name", key), "floor": fl, "rects": rects,
                                "polys": polys, "void": bool(r.get("void", False)),
                                "heated": bool(r.get("heated", not r.get("void", False))),
+                               "heating": r.get("heating"),
                                "h": self._ceiling_checked(r.get("ceiling"), fl, what)})
         keys = [r["key"] for r in self.rooms]
         dup = {k for k in keys if keys.count(k) > 1}
@@ -181,6 +183,12 @@ class House:
             self.stair_tops.add((self._floor(t.get("floor"), "stair_tops"), t.get("wall", "h"), round(t["at"], 3)))
 
         self.lights = d.get("lights") or []
+
+        self.air_paths = []
+        for i, a in enumerate(d.get("air_paths") or []):
+            what = f"air_paths[{i}]"
+            pair = self._pair(a.get("rooms"), what)
+            self.air_paths.append({"rooms": sorted(pair), "area": _num(a.get("area"), f"{what} area")})
 
         self.outside = d.get("outside")
         self.sensors = []
@@ -465,6 +473,7 @@ def house_json(h):
         "sensors": h.sensors,
         "outside": h.outside,
         "thermal": thermal_json(h),
+        "radiators": radiators_json(h),
     }
 
 
@@ -495,6 +504,81 @@ def _overlap(ra, rb):
     return tot
 
 
+# Panel radiator output at delta-T 50 (the catalogue rating), W per metre of
+# length for a 600 mm high panel, by type: 10 = single panel, 11 = single with
+# fins, 21 = double with one row of fins, 22 = double with two.  Typical
+# catalogue figures; other heights scale as (height / 600 mm) ** 0.85.
+PANEL_W_PER_M = {10: 830, 11: 1180, 21: 1530, 22: 1950, 33: 2750}
+UNDERFLOOR_W_PER_M2 = 70        # wet underfloor heating, typical design output
+
+
+def heating_watts(r, area, flow=75.0):
+    """A room's full-on heat output (W) from its `heating:` list.  Panel
+    radiators are derated from their delta-T 50 rating to the flow temperature
+    (mean water 5 C below flow, room at 20 C, exponent 1.3); underfloor
+    heating and plain watts are taken as given.  The card fits one factor on
+    top: the share of the time the heating is on."""
+    derate = max(0.0, (flow - 5 - 20) / 50) ** 1.3
+    total = 0.0
+    for i, e in enumerate(r["heating"] or []):
+        what = f"room {r['key']} heating[{i}]"
+        kind = e.get("type", "panel")
+        level = _num(e.get("level", 1.0), f"{what} level")     # 0 = off, 0.25 = a TRV turned well down
+        before = total
+        if "watts" in e:
+            total += _num(e["watts"], what)
+        elif kind == "panel":
+            t = e.get("panels", 22)
+            if t not in PANEL_W_PER_M:
+                raise HouseError(f"{what}: panels is the radiator type, one of {sorted(PANEL_W_PER_M)}")
+            w, ht = _num(e.get("width"), f"{what} width"), _num(e.get("height", 0.6), f"{what} height")
+            total += PANEL_W_PER_M[t] * w * (ht / 0.6) ** 0.85 * derate
+        elif kind == "underfloor":
+            total += _num(e.get("area", area), f"{what} area") * e.get("w_per_m2", UNDERFLOOR_W_PER_M2)
+        else:
+            raise HouseError(f"{what}: type is panel or underfloor (or give watts)")
+        total = before + (total - before) * level
+    return total
+
+
+PANEL_DEPTH = {10: 0.05, 11: 0.07, 21: 0.08, 22: 0.10, 33: 0.16}
+
+
+def radiators_json(h):
+    """Placed panel radiators for drawing: per floor, {room, rect (plan
+    footprint, standing just off the wall on the room's side), z0, z1, level}.
+    A panel is placed by `wall`, `at` and `from` like a window (it runs from
+    `from` for its width); `off_floor` (default 0.15 m) is the gap below it."""
+    out = {f: [] for f in h.floors}
+    for r in h.rooms:
+        for i, e in enumerate(r["heating"] or []):
+            if e.get("type", "panel") != "panel" or "wall" not in e:
+                continue
+            what = f"room {r['key']} heating[{i}]"
+            axis, at, a0 = e["wall"], _num(e.get("at"), f"{what} at"), _num(e.get("from"), f"{what} from")
+            if axis not in ("h", "v"):
+                raise HouseError(f"{what}: wall must be h or v")
+            a1 = a0 + _num(e.get("width"), f"{what} width")
+            depth, gap = PANEL_DEPTH.get(e.get("panels", 22), 0.1), h.wall_t / 2 + 0.04
+            mid = (a0 + a1) / 2
+            side = None
+            for sgn in (1, -1):         # which side of the wall is this room?
+                probe = at + sgn * (gap + 0.05)
+                x, y = (mid, probe) if axis == "h" else (probe, mid)
+                if h.room_of(r["floor"], x, y) == r["key"]:
+                    side = sgn
+                    break
+            if side is None:
+                raise HouseError(f"{what}: wall {axis} at {at} is not a wall of {r['key']}")
+            n0, n1 = sorted((at + side * gap, at + side * (gap + depth)))
+            rect = [a0, n0, a1, n1] if axis == "h" else [n0, a0, n1, a1]
+            z0 = e.get("off_floor", 0.15)
+            out[r["floor"]].append({"room": r["key"], "rect": [round(v, 3) for v in rect],
+                                    "z0": z0, "z1": round(z0 + e.get("height", 0.6), 3),
+                                    "level": e.get("level", 1)})
+    return out
+
+
 def thermal_json(h):
     """Rooms (and stairwell voids) as nodes of a heat network, linked to each
     other, the outside and the ground by conductances G in W/K.  The card
@@ -510,10 +594,13 @@ def thermal_json(h):
 
     rooms = {r["key"]: r for r in h.rooms}
     info = {}
+    emitters = any(r["heating"] for r in h.rooms)
     for r in h.rooms:
         area, ceil = _area(r), _mean_ceiling(r)
         info[r["key"]] = {"key": r["key"], "floor": r["floor"], "area": round(area, 2),
                           "volume": round(area * ceil, 2), "heated": r["heated"]}
+        if emitters:
+            info[r["key"]]["heat"] = round(heating_watts(r, area, U["flow_temperature"]), 1)
         add(r["key"], "outside", 0.33 * U["air_changes"] * area * ceil)     # draughts
 
     # walls: the same boundary walk as wall_segments, keeping which side each room is on
@@ -585,6 +672,9 @@ def thermal_json(h):
                 add(r["key"], "ground" if base < EPS else "outside",
                     max(0.0, bottom_left) * U["floor_ground" if base < EPS else "floor_exposed"])
 
+    for i, a in enumerate(h.air_paths):       # openings the plan doesn't show, e.g. a hall open up the stairwell
+        add(a["rooms"][0], a["rooms"][1], a["area"] * U["open"])
+
     for fl, (x0, y0, x1, y1) in h.skylights:
         key = h.room_of(fl, (x0 + x1) / 2, (y0 + y1) / 2)
         if key:
@@ -601,6 +691,7 @@ def thermal_json(h):
             add(key, "outside", glass * U["window"] + (L * bay["height"] - glass) * U["wall_external"])
 
     return {"nodes": list(info.values()),
+            "emitters": emitters,
             "links": [[a, b, round(g, 2)] for (a, b), g in sorted(links.items())],
             "ground": U["ground_temperature"]}
 

@@ -107,6 +107,33 @@ thermal:                       # optional: override any heat-loss figure (W/m2K)
 
 Mark rooms with no heating (a loft, a cellar, a garage) with `heated: false` on the room. Stairwell voids are unheated already.
 
+Better: list each room's heating, and the estimate follows where the heat actually goes. Once any room has a `heating:` list, rooms without one count as unheated.
+
+```yaml
+rooms:
+  - key: living
+    ...
+    heating:
+      - {type: panel, panels: 22, width: 1.2, height: 0.6}   # panel radiator: type 10, 11, 21, 22 or 33, size in metres
+      - {type: underfloor}                                     # wet underfloor heating (area: default the whole room)
+      - {watts: 500}                                           # anything else, full-on output
+      - {type: panel, width: 1.0, level: 0.25}                 # level: 0 = off, 0.25 = TRV turned well down
+      - {type: panel, width: 1.2, wall: h, at: 0, from: 1.4}   # placed like a window: drawn on that wall
+thermal:
+  flow_temperature: 60    # boiler flow (C); radiators are derated from their delta-T 50 rating
+```
+
+A panel with `wall`, `at` and `from` is drawn in the model, standing just off that wall on the room's side, 0.15 m off the floor (`off_floor` to change), grey when its `level` is 0.
+
+If air moves between two rooms through something the plan doesn't show (a hall open up the stairwell, a hatch), add it:
+
+```yaml
+air_paths:
+  - {rooms: [hall, stairwell], area: 1.6}    # m2 of opening, at the `open` U-value
+```
+
+Radiator outputs come from typical catalogue figures per metre (approximate), derated to the flow temperature; underfloor heating counts 70 W/m² (`w_per_m2` to change it). The card then fits one factor, the share of the time the heating is on, and shows it.
+
 The `thermal` defaults are rough figures for a UK house: `wall_external` 1.5 (solid brick is nearer 2, a filled cavity 0.5), `wall_earth` 0.5 (walls of a floor below ground), `window` 2.8 (single glazing about 5), `door_external` 3, `roof` 0.3 (an insulated loft), `floor_ground` 0.7, `floor_exposed` 0.5, `wall_internal` 2, `floor_internal` 1.5, `door` 10 (an internal door that is open some of the time), `open` 30 (archways, banisters and stairwells, where air moves freely), `air_changes` 0.5 per hour, and `ground_temperature` 10 °C.
 
 ![Temperature mode](docs/temperature.png)
@@ -115,9 +142,9 @@ The `thermal` defaults are rough figures for a UK house: `wall_external` 1.5 (so
 
 The builder turns the house into a heat network. Each room (and stairwell void) is a node, linked to its neighbours, the outside and the ground by a conductance in W/K. That conductance comes from shared wall, floor and ceiling areas, doors and openings, windows, the roof and draughts, using the U-values above.
 
-The card holds each room with a sensor at its reading (the mean, if it has several), the outside at the outside temperature and the ground at `ground_temperature`. It then solves for the steady state. Heating is modelled as one rate per square metre of heated floor, fitted so that the sensed rooms balance as well; the card shows the fitted figure. Rooms without a sensor settle where the heat coming in from heating and warmer neighbours matches what they lose. The house average is weighted by room volume.
+The card holds each room with a sensor at its reading (the mean, if it has several), the outside at the outside temperature and the ground at `ground_temperature`. It then solves for the steady state. Heating is each room's full-on emitter output times one fitted factor (the share of the time the heating is on), or without `heating:` lists one rate per square metre of heated floor; either way the factor is fitted so that the sensed rooms balance as well, and the card shows it. Rooms without a sensor settle where the heat coming in from heating and warmer neighbours matches what they lose. The house average is weighted by room volume.
 
-It is an estimate, not a measurement. It assumes every heated room gets the same heat per square metre, and it ignores sun, people, cooking, thermostats and how fast rooms warm up and cool down, so a room with its radiator off or a sunny window will be off. More sensors, spread across floors and sides of the house, make it better. If the outside temperature is unavailable the card leaves the outside out of the model rather than guessing.
+It is an estimate, not a measurement. It assumes every emitter is on for the same share of the time (thermostatic radiator valves break that), and it ignores sun, people, cooking, thermostats and how fast rooms warm up and cool down, so a room with its radiator off or a sunny window will be off. More sensors, spread across floors and sides of the house, make it better. If the outside temperature is unavailable the card leaves the outside out of the model rather than guessing.
 
 ## The illumination model
 
