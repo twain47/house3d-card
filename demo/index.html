@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>house3d card demo</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #fafafa;
+    --primary-color: #03a9f4; --primary-text-color: #212121; --secondary-text-color: #727272;
+    --divider-color: #e0e0e0; --card-background-color: #fff; --secondary-background-color: #eef0f3; }
+  main { max-width: 1200px; margin: 16px auto; padding: 0 12px; }
+  p { color: #555; font-size: 14px; }
+  ha-card { display: block; background: #fff; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+</style>
+</head>
+<body>
+<main>
+  <p>house3d card with the example house and stand-in Home Assistant states. Serve the repository root
+  (<code>python3 -m http.server</code>) and open <code>/demo/</code>.
+  Click a room or a light pin; the buttons toggle the stand-in lights.</p>
+  <div id="slot"></div>
+</main>
+<script type="module">
+  import '../dist/house3d-card.js';
+
+  const states = {};
+  const set = (id, on, pct = 100, name) => {
+    states[id] = { entity_id: id, state: on ? 'on' : 'off',
+      attributes: { friendly_name: name, ...(on && id.startsWith('light.') ? { brightness: Math.round(pct * 2.55) } : {}) } };
+  };
+  set('light.living_room', true, 70, 'Living Room');
+  set('light.kitchen', true, 100, 'Kitchen');
+  set('switch.kitchen_cabinet_lights', true, 100, 'Kitchen Cabinet Lights');
+  set('light.hall', false, 0, 'Hall');
+  set('light.landing', true, 30, 'Landing');
+  set('light.bedroom_1', false, 0, 'Bedroom 1');
+  set('light.bedroom_2', true, 50, 'Bedroom 2');
+
+  const card = document.createElement('house3d-card');
+  card.setConfig({ title: 'Example house', model: '../example/house.json', height: '80vh' });
+  const push = () => { card.hass = { states: { ...states }, callService } ; };
+  function callService(domain, service, data) {
+    const id = data.entity_id, st = states[id];
+    if (service === 'toggle') set(id, st.state !== 'on', 100, st.attributes.friendly_name);
+    if (service === 'turn_on') set(id, true, data.brightness_pct ?? 100, st.attributes.friendly_name);
+    push();
+  }
+  push();
+  document.getElementById('slot').append(card);
+</script>
+</body>
+</html>

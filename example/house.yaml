@@ -1,0 +1,99 @@
+# Example house for house3d: a classic "two up, two down" with a pitched-roof loft,
+# the house a child draws: front door in the middle, a window either side, two above.
+#
+# Build:  python3 tools/build_house.py example/house.yaml example/house.json
+#
+# Plan coordinates in metres: x runs east (left to right on the plan), y runs
+# north (front wall at y = 0, back wall at y = 6), z up.  Rooms are lists of
+# rectangles [x0, y0, x1, y1]; walls are worked out from the room edges, so a
+# wall between two rooms is drawn once.
+
+wall_thickness: 0.15
+slab_thickness: 0.2
+door_height: 2.0            # default top of a "door" opening
+opening_height: 2.3         # default top of an "opening" (an archway)
+banister_height: 0.9
+
+floors:                     # bottom to top; base = floor level, storey = ceiling height
+  - {key: ground, name: Ground, base: 0.0, storey: 2.6}
+  - {key: first, name: First, base: 2.8, storey: 2.4}
+  - {key: loft, name: Loft, base: 5.4, storey: 3.0}
+
+rooms:
+  - {key: living, name: Living Room, floor: ground, rects: [[0, 0, 3.5, 6]]}
+  - {key: hall, name: Hall, floor: ground, rects: [[3.5, 0, 4.5, 6]]}
+  - {key: kitchen, name: Kitchen, floor: ground, rects: [[4.5, 0, 8, 6]]}
+
+  - {key: bedroom_1, name: Bedroom 1, floor: first, rects: [[0, 0, 3.5, 6]]}
+  # The landing is two rectangles either side of the stairwell; the stairwell
+  # is a void (a hole in the floor), with a banister along the landing.
+  - {key: landing, name: Landing, floor: first, rects: [[3.5, 0, 4.5, 1.55], [3.5, 4.8, 4.5, 6]]}
+  - {key: stairwell, floor: first, rects: [[3.5, 1.55, 4.5, 4.8]], void: true}
+  - {key: bedroom_2, name: Bedroom 2, floor: first, rects: [[4.5, 0, 8, 6]]}
+
+  # Pitched roof, ridge running east-west: the ceiling rises at 45 degrees
+  # from the front and back eaves, which gives the gable ends their triangle.
+  - key: loft
+    name: Loft
+    floor: loft
+    rects: [[0, 0, 8, 6]]
+    ceiling: {type: attic, axis: y, from: 0, to: 6, knee: 0.0, pitch: 45}
+
+stairs:                     # a flight rises from y0 to y1 between x0 and x1
+  - {key: main, floor: ground, x0: 3.55, x1: 4.45, y0: 1.55, y1: 4.8, steps: 13}
+
+banisters:                  # pairs of rooms separated by a banister, not a wall
+  - [landing, stairwell]
+
+# Doors and windows sit on a wall: wall h = an east-west wall at y = at,
+# wall v = a north-south wall at x = at; from/to run along that wall.
+doors:
+  - {floor: ground, wall: h, at: 0, from: 3.6, to: 4.4}                # front door
+  - {floor: ground, wall: v, at: 3.5, from: 0.4, to: 1.2}              # hall -> living room
+  - {floor: ground, wall: v, at: 4.5, from: 0.4, to: 1.2}              # hall -> kitchen
+  - {floor: ground, wall: h, at: 6, from: 6.6, to: 7.4}                # back door
+  - {floor: first, wall: v, at: 3.5, from: 5.0, to: 5.75}              # bedroom 1
+  - {floor: first, wall: v, at: 4.5, from: 5.0, to: 5.75}              # bedroom 2
+
+windows:
+  - {floor: ground, wall: h, at: 0, from: 1.15, to: 2.35, sill: 0.9, head: 2.1}
+  - {floor: ground, wall: h, at: 0, from: 5.65, to: 6.85, sill: 0.9, head: 2.1}
+  - {floor: ground, wall: h, at: 6, from: 1.15, to: 2.35, sill: 0.9, head: 2.1}
+  - {floor: ground, wall: h, at: 6, from: 4.9, to: 6.1, sill: 1.0, head: 2.1}   # over the sink
+  - {floor: first, wall: h, at: 0, from: 1.15, to: 2.35, sill: 0.9, head: 2.0}
+  - {floor: first, wall: h, at: 0, from: 5.65, to: 6.85, sill: 0.9, head: 2.0}
+  - {floor: first, wall: h, at: 0, from: 3.75, to: 4.25, sill: 1.1, head: 1.7}  # little landing window
+  - {floor: loft, wall: v, at: 0, from: 2.6, to: 3.4, sill: 1.3, head: 1.9}     # gable ends
+  - {floor: loft, wall: v, at: 8, from: 2.6, to: 3.4, sill: 1.3, head: 1.9}
+
+skylights:
+  - {floor: loft, rect: [5.2, 1.0, 6.2, 1.8]}
+
+# Lights: entity is a light.* (dimmable) or switch.* entity, or local.* for a
+# fitting Home Assistant doesn't control (the card's On/Off is then a preview).
+# fitting: globe, pendant, ceiling, downlight, spot, strip or none.
+# Output: lumens, or watts (x lm_per_w, default 80 for LED), or the fitting's
+# default per point.  points: where each lamp is (default: x, y); row: a line
+# of evenly spaced lamps.  A point can carry an aim [ax, ay, az] (default
+# straight down, [0, 0, -1]) for angled spots.
+lights:
+  - {entity: light.living_room, floor: ground, x: 1.75, y: 3.0, fitting: pendant, lumens: 800}
+  - entity: light.kitchen
+    floor: ground
+    x: 6.25
+    y: 3.0
+    fitting: downlight
+    points: [[5.4, 1.5], [7.1, 1.5], [5.4, 4.5], [7.1, 4.5]]
+    note: 4 downlights
+  - entity: switch.kitchen_cabinet_lights
+    floor: ground
+    x: 6.25
+    y: 5.7
+    fitting: strip
+    row: {from: [4.8, 5.7], to: [7.8, 5.7], count: 7}
+    note: LED strip under the wall cupboards
+  - {entity: light.hall, floor: ground, x: 4.0, y: 0.8, fitting: ceiling}
+  - {entity: light.landing, floor: first, x: 4.0, y: 5.4, fitting: ceiling}
+  - {entity: light.bedroom_1, floor: first, x: 1.75, y: 3.0, fitting: globe}
+  - {entity: light.bedroom_2, floor: first, x: 6.25, y: 3.0, fitting: globe, watts: 9.5, note: 9.5 W LED}
+  - {entity: local.loft_bulb, name: Loft bulb, floor: loft, x: 4.0, y: 3.0, fitting: pendant, lumens: 400}
